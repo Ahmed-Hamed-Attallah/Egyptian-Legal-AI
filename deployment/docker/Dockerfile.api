@@ -95,7 +95,7 @@ COPY --chown=mizan:mizan workers ./workers
 COPY --chown=mizan:mizan scripts ./scripts
 COPY --chown=mizan:mizan pyproject.toml requirements.txt ./
 
-RUN mkdir -p /app/data/documents /app/logs /app/artifacts \
+RUN mkdir -p /app/data/documents /app/logs /app/artifacts /models \
     && chown -R mizan:mizan /app/data /app/logs /app/artifacts /models
 
 USER mizan

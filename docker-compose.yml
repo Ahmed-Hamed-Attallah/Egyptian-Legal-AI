@@ -1,33 +1,45 @@
 # =============================================================================
 # Egyptian Legal AI — full stack
 #
-#   docker compose --profile worker up -d --build
+#   docker compose up -d --build              # 4 services, worker inside the API
+#   docker compose --profile worker up -d     # 5 services, isolated worker
 #
 # Profiles
-#   default   postgres, qdrant, api, web          (WORKER_EMBEDDED=true)
-#   worker    adds the separate ingestion process (WORKER_EMBEDDED=false)
-#   cache     adds Redis — only useful once CACHE_ENABLED=true and the driver
-#             is installed. Currently dead config; kept behind a profile so it
-#             is not started by accident.
+#   default   postgres, qdrant, api, web
+#   worker    adds the separate ingestion process
+#   cache     adds Redis — dead config today (CACHE_ENABLED=false, driver not
+#             installed). Behind a profile so it never starts by accident.
 #
-# Read this before changing anything: the depends_on health gates are the fix
-# for "requests appear in the log minutes after I sent them". Uvicorn's --reload
-# creates the listening socket in the reloader parent, so traffic arrives while
-# the 28 s BM25 build is still running. service_healthy removes that window.
+# WORKER RULE — read before changing:
+#   WORKER_EMBEDDED_COMPOSE=true  (default) → worker runs INSIDE the api
+#                                             container. Do NOT use --profile worker.
+#   WORKER_EMBEDDED_COMPOSE=false           → you MUST use --profile worker,
+#                                             otherwise uploads return 202 and
+#                                             sit in the queue forever.
+#
+# depends_on health gates are the fix for "requests appear in the log minutes
+# after I sent them": traffic must not arrive while the BM25 index is building.
 # =============================================================================
 
 name: mizan
 
 x-common-env: &common-env
-  APP_ENV: ${APP_ENV:-production}
+  APP_ENV: ${APP_ENV:-development}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
   TIMEZONE: Africa/Cairo
   PYTHONPATH: /app
+  # 12 cores, three CPU models: torch's default intra-op parallelism
+  # oversubscribes and slows EVERY request. 2 is the measured sweet spot.
+  OMP_NUM_THREADS: "2"
+  MKL_NUM_THREADS: "2"
+  OPENBLAS_NUM_THREADS: "2"
+  TOKENIZERS_PARALLELISM: "false"
 
 x-db-env: &db-env
+  # Internal service name + internal port. The host mapping (5433) is irrelevant here.
   DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-legal_ai_user}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-egyptian_legal_ai}
   POSTGRES_HOST: postgres
-  POSTGRES_PORT: 5432
+  POSTGRES_PORT: "5432"
   POSTGRES_DB: ${POSTGRES_DB:-egyptian_legal_ai}
   POSTGRES_USER: ${POSTGRES_USER:-legal_ai_user}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -35,8 +47,16 @@ x-db-env: &db-env
 x-qdrant-env: &qdrant-env
   QDRANT_URL: http://qdrant:6333
   QDRANT_API_KEY: ${QDRANT_API_KEY:-}
-  QDRANT_COLLECTION: ${QDRANT_COLLECTION_NAME:-egyptian_legal}
   QDRANT_COLLECTION_NAME: ${QDRANT_COLLECTION_NAME:-egyptian_legal}
+  QDRANT_COLLECTION: ${QDRANT_COLLECTION_NAME:-egyptian_legal}
+
+# Bound container logs so `docker compose logs` cannot fill the disk.
+# The application's own rotating file log lives in ./logs/app.log.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
 
 services:
   # ------------------------------------------------------------------ postgres
@@ -44,17 +64,20 @@ services:
     image: postgres:16-alpine
     container_name: mizan-postgres
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-egyptian_legal_ai}
       POSTGRES_USER: ${POSTGRES_USER:-legal_ai_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       # Arabic legal text — UTF-8 must be explicit, not inherited.
-      initdb: --encoding=UTF8 --locale=C.UTF-8
+      # NOTE: the variable is POSTGRES_INITDB_ARGS, not `initdb`.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     ports:
-      # Loopback only: lets you run psql/pgAdmin from the host without exposing 5432.
-      - "127.0.0.1:5432:5432"
+      # HOST 5433 → CONTAINER 5432. Host 5432 is your native apt Postgres;
+      # 5433 avoids the conflict. psql from the host: -p 5433.
+      - "127.0.0.1:5433:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-legal_ai_user} -d ${POSTGRES_DB:-egyptian_legal_ai}"]
       interval: 10s
@@ -68,19 +91,23 @@ services:
     image: qdrant/qdrant:v1.12.4
     container_name: mizan-qdrant
     restart: unless-stopped
-    environment:
-      # Set only if you actually want auth. Empty => local, unauthenticated.
-      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
-      # Storage is on an NVMe host disk; keep mmap on for speed.
-      QDRANT__STORAGE__ON_DISK_PAYLOAD: "true"
+    logging: *default-logging
+
+    # No API key line: ports are loopback-only, so nothing off-host can reach it.
+    # Setting it to "" is ambiguous (Qdrant may parse it as a real empty key),
+    # so the variable is omitted entirely.
+    # No ON_DISK_PAYLOAD: the payload is small and the mandatory post-filter
+    # reads it on every hit — RAM is faster than mmap here.
+
     volumes:
       - qdrant-data:/qdrant/storage
       - qdrant-snapshots:/qdrant/snapshots
     ports:
-      - "127.0.0.1:6333:6333"    # REST — dashboard/API from host
-      - "127.0.0.1:6334:6334"    # gRPC
+      - "127.0.0.1:6333:6333"   # REST
+      - "127.0.0.1:6334:6334"   # gRPC
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:6333/readyz || exit 1"]
+      # bash's /dev/tcp — the Qdrant image does not reliably ship wget/curl.
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -97,6 +124,7 @@ services:
     image: mizan-api:latest
     container_name: mizan-api
     restart: unless-stopped
+    logging: *default-logging
     env_file: [.env]
     environment:
       <<: [*common-env, *db-env, *qdrant-env]
@@ -105,39 +133,57 @@ services:
       API_PREFIX: /api/v1
       UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
       MIGRATE_STRICT: "1"
-      # Same-origin behind nginx => preflights never fire.
+      ALEMBIC_CONFIG: src/storage/database/migrations/alembic.ini
+      # Same-origin through the web proxy => preflights never fire.
       CORS_ORIGINS: ${PUBLIC_ORIGIN:-http://localhost}
       CORS_ALLOW_ORIGIN_REGEX: ""
-      # The worker runs as its own service under --profile worker.
-      WORKER_EMBEDDED: ${WORKER_EMBEDDED_COMPOSE:-false}
+      # true  → worker runs in this container (no --profile worker needed)
+      # false → you MUST run --profile worker
+      WORKER_EMBEDDED: ${WORKER_EMBEDDED_COMPOSE:-true}
       WORKER_ENABLED: "true"
+      WORKER_JOB_STORE: sql
       DOCUMENT_STORAGE_DIR: /app/data/documents
       LOG_DIR: /app/logs
-      # OCR is not in the image unless INSTALL_OCR=1.
+      ARTIFACTS_DIR: /app/artifacts
+      # OCR is not in the image unless INSTALL_OCR=1. These must agree.
       OCR_ENABLED: ${OCR_ENABLED:-false}
-      # Local 3B model does not fit in 4 GB VRAM and is slow on CPU. Disabled
-      # by default; retrieval + Groq only. See docs/TECH_STACK.md.
+      # Local 3B model needs ~6 GB > 4 GB VRAM. Empty = API-only generation.
       LOCAL_MODEL_NAME: ${LOCAL_MODEL_NAME:-}
       LLM_FALLBACK_ORDER: ${LLM_FALLBACK_ORDER:-}
     volumes:
-      # Upload bytes MUST survive container restarts: a queued job references
+      # Upload bytes MUST survive restarts: a queued job references
       # data/documents/<tenant>/<doc>/source.* and data/documents/jobs/<tenant>/<job>/.
       - ./data/documents:/app/data/documents
       - ./data/raw:/app/data/raw:ro
       - hf-cache:/models
+      # Bind mounts, NOT named volumes, so `grep duration_ms logs/app.log`
+      # works from the host. Both api and worker MUST use the same target.
       - ./logs:/app/logs
       - ./artifacts:/app/artifacts
     ports:
-      - "127.0.0.1:8000:8000"   # host debugging only; nginx is the public path
+      - "127.0.0.1:8000:8000"   # host debugging; the web proxy is the public path
     depends_on:
       postgres: {condition: service_healthy}
       qdrant:   {condition: service_healthy}
+    healthcheck:
+      # First boot downloads ~2.2 GB of model weights into hf-cache. 90 s is
+      # not enough on a slow link; 600 s prevents a false unhealthy verdict.
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 600s
+    # Embedded worker gets time to finish an in-flight ingestion job.
+    stop_grace_period: 30s
     networks: [mizan]
 
   # ----------------------------------------------------------------- ingestion
   # Owns CPU-bound work: parsing, Arabic normalization, legal chunking,
-  # embedding, Qdrant writes. Separated from the API so a 50 MB PDF cannot add
-  # seconds to a user's chat answer.
+  # embedding, Qdrant writes. Separated so a 50 MB PDF cannot add seconds
+  # to a user's chat answer.
+  #
+  # ONLY start this with WORKER_EMBEDDED_COMPOSE=false, otherwise two workers
+  # claim from the same queue.
   worker:
     build:
       context: .
@@ -147,6 +193,7 @@ services:
     image: mizan-worker:latest
     container_name: mizan-worker
     restart: unless-stopped
+    logging: *default-logging
     profiles: [worker]
     env_file: [.env]
     environment:
@@ -161,10 +208,12 @@ services:
       WORKER_JOB_STORE: sql
       DOCUMENT_STORAGE_DIR: /app/data/documents
       LOG_DIR: /app/logs
+      ARTIFACTS_DIR: /app/artifacts
       OCR_ENABLED: ${OCR_ENABLED:-false}
       LOCAL_MODEL_NAME: ${LOCAL_MODEL_NAME:-}
     volumes:
-      # Same paths, same uid (10001) as the API — the worker reads files the API wrote.
+      # Same paths, same uid (10001) as the API — the worker reads files the
+      # API wrote, and writes to the SAME log file.
       - ./data/documents:/app/data/documents
       - ./data/raw:/app/data/raw:ro
       - hf-cache:/models
@@ -173,11 +222,11 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
       qdrant:   {condition: service_healthy}
-      api:      {condition: service_healthy}   # schema migrated before we poll jobs
+      api:      {condition: service_healthy}   # schema migrated before we poll
+    stop_grace_period: 30s
     networks: [mizan]
 
   # ----------------------------------------------------------------------- web
-    # ----------------------------------------------------------------------- web
   web:
     build:
       # Repo ROOT, not ./web — the Dockerfile copies with a `web/` prefix.
@@ -198,6 +247,7 @@ services:
     image: mizan-web:latest
     container_name: mizan-web
     restart: unless-stopped
+    logging: *default-logging
     environment:
       BACKEND_URL: http://api:8000
       NODE_ENV: production
@@ -209,11 +259,12 @@ services:
 
   # --------------------------------------------------------------------- redis
   # Optional. CACHE_ENABLED is false and the redis driver is not installed, so
-  # nothing reads this. Add it only when you implement answer/embedding caching.
+  # nothing reads this. Enable only when you implement answer/embedding caching.
   redis:
     image: redis:7-alpine
     container_name: mizan-redis
     restart: unless-stopped
+    logging: *default-logging
     profiles: [cache]
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:

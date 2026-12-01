@@ -58,7 +58,7 @@ COPY --chown=mizan:mizan workers ./workers
 COPY --chown=mizan:mizan pyproject.toml requirements.txt ./
 
 # Same uid as the API so both can read/write data/documents and data/jobs.
-RUN mkdir -p /app/data/documents /app/logs /app/artifacts \
+RUN mkdir -p /app/data/documents /app/logs /app/artifacts /models \
     && chown -R mizan:mizan /app/data /app/logs /app/artifacts /models
 
 USER mizan

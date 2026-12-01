@@ -57,24 +57,39 @@ class _TracebackPreservingQueueHandler(logging.handlers.QueueHandler):
 
 
 def _build_sinks(level: int) -> list[logging.Handler]:
+    """Console is mandatory; the rotating file is best-effort.
+
+    A bind-mounted LOG_DIR may be owned by a different uid than the container
+    user. That must degrade to stdout-only, not raise PermissionError during
+    module import and take the whole API down before it can serve /health/live.
+    """
     formatter = logging.Formatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT)
 
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(formatter)
     console.setLevel(level)
+    sinks: list[logging.Handler] = [console]
 
-    logs_dir: Path = settings.LOG_DIR
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    file_handler = logging.handlers.RotatingFileHandler(
-        filename=logs_dir / "app.log",
-        maxBytes=10 * 1024 * 1024,
-        backupCount=5,
-        encoding="utf-8",          # Arabic text must survive the round-trip
-    )
+    try:
+        logs_dir: Path = settings.LOG_DIR
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.handlers.RotatingFileHandler(
+            filename=logs_dir / "app.log",
+            maxBytes=10 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "File logging disabled (%s). Continuing with stdout only. "
+            "Fix ownership of LOG_DIR to restore logs/app.log.", exc
+        )
+        return sinks
+
     file_handler.setFormatter(formatter)
     file_handler.setLevel(level)
-
-    return [console, file_handler]
+    sinks.append(file_handler)
+    return sinks
 
 
 def setup_logging(force: bool = False) -> None:
