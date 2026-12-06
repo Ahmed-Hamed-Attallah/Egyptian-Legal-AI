@@ -71,44 +71,48 @@ def validate_password_length(password: str) -> None:
 
 
 class PasswordHasher:
-    """Password hashing using bcrypt via passlib."""
+    """Password hashing using bcrypt directly."""
 
     def __init__(self, rounds: int = 12):
         self._rounds = rounds
-        self._crypt = self._build_crypt()
-
-    def _build_crypt(self):
         try:
-            from passlib.context import CryptContext
+            import bcrypt
 
-            return CryptContext(
-                schemes=["bcrypt"],
-                deprecated="auto",
-                bcrypt__rounds=self._rounds,
-                bcrypt__truncate_error=True,
-            )
+            self._bcrypt = bcrypt
         except ImportError as exc:
             raise AuthenticationError(
-                "passlib is required for password hashing. "
-                "Install with: pip install 'passlib[bcrypt]' 'bcrypt<5'"
+                "bcrypt is required for password hashing. "
+                "Install with: pip install 'bcrypt>=4,<5'"
             ) from exc
 
     def hash(self, password: str) -> str:
         validate_password_length(password)
-        return self._crypt.hash(password)
+        password_bytes = password.encode("utf-8")
+        return self._bcrypt.hashpw(
+            password_bytes,
+            self._bcrypt.gensalt(rounds=self._rounds),
+        ).decode("ascii")
 
     def verify(self, password: str, password_hash: str) -> bool:
         if not password or not password_hash:
             return False
         try:
-            return bool(self._crypt.verify(password, password_hash))
+            return bool(
+                self._bcrypt.checkpw(
+                    password.encode("utf-8"),
+                    password_hash.encode("ascii"),
+                )
+            )
         except Exception as exc:
             logger.warning("Password verification error: %s", exc)
             return False
 
     def needs_rehash(self, password_hash: str) -> bool:
         try:
-            return bool(self._crypt.needs_update(password_hash))
+            parts = password_hash.split("$")
+            if len(parts) < 4 or parts[1] not in {"2a", "2b", "2y"}:
+                return False
+            return int(parts[2]) != self._rounds
         except Exception:
             return False
 

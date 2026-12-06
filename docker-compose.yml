@@ -93,9 +93,9 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
-    # No API key line: ports are loopback-only, so nothing off-host can reach it.
-    # Setting it to "" is ambiguous (Qdrant may parse it as a real empty key),
-    # so the variable is omitted entirely.
+    # Require the API key for local REST/gRPC access; keep ports loopback-only.
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?set QDRANT_API_KEY in .env}
     # No ON_DISK_PAYLOAD: the payload is small and the mandatory post-filter
     # reads it on every hit — RAM is faster than mmap here.
 

@@ -200,6 +200,17 @@ class TestPasswordBytes:
 
         validate_password_length("StrongPass123")
 
+    def test_password_hash_round_trip(self):
+        from src.security.authentication import PasswordHasher
+
+        hasher = PasswordHasher(rounds=4)
+        password_hash = hasher.hash("StrongPass123")
+
+        assert password_hash.startswith("$2")
+        assert hasher.verify("StrongPass123", password_hash)
+        assert not hasher.verify("WrongPass123", password_hash)
+        assert not hasher.needs_rehash(password_hash)
+
 
 # ------------------------------------------------------------- retrieval math
 class TestFusionProvenance:
